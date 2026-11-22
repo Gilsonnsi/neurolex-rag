@@ -4,4 +4,5 @@ __pycache__/
 data/raw/
 data/clean/
 data/chroma/
+data/chunks.json
 *.npy
