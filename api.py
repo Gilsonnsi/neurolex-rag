@@ -3,6 +3,8 @@ from pathlib import Path
 
 import chromadb
 import numpy as np
+import os
+import httpx
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 from sentence_transformers import SentenceTransformer
@@ -12,7 +14,16 @@ VECTORS_PATH = Path("data/vectors.npy")
 CHROMA_DIR = Path("data/chroma")
 COLLECTION_NAME = "neurolex_enr"
 MODEL_NAME = "paraphrase-multilingual-MiniLM-L12-v2"
-
+OLLAMA_URL = "http://localhost:11434/api/chat"
+LLM_MODEL = os.getenv("OLLAMA_MODEL", "mistral")  # change en "qwen2.5:3b" si besoin
+MIN_SCORE = 0.3
+SYSTEM_PROMPT = (
+    "Tu es un assistant expert qui répond uniquement en français à partir du contexte fourni. "
+    "N'utilise aucune connaissance extérieure. "
+    "Si la réponse ne figure pas explicitement dans le contexte, réponds exactement : "
+    "« Je ne sais pas d'après les documents. » "
+    "Cite systématiquement les passages utilisés entre crochets, par exemple [1] ou [2]."
+)
 app = FastAPI(title="NeuroLex RAG API", version="1.0")
 
 # Initialisation de la base vectorielle persistante et du modèle d'embedding (identique à l'étape 3)
@@ -30,6 +41,14 @@ def get_collection():
 class Question(BaseModel):
     question: str = Field(..., min_length=1, description="Question en langage naturel")
     k: int = Field(default=4, ge=1, le=20, description="Nombre de passages à retourner")
+
+def build_prompt(question: str, passages: list[dict]) -> str:
+    blocks = []
+    for i, p in enumerate(passages, start=1):
+        ref = f"{p['source']}, p. {p['page']}" if p.get("page", 0) > 0 else p["source"]
+        blocks.append(f"[{i}] ({ref})\n{p['texte']}")
+    contexte = "\n\n".join(blocks)
+    return f"Contexte :\n{contexte}\n\nQuestion : {question}"
 
 
 @app.post("/index")
@@ -137,3 +156,48 @@ def search(q: Question):
         )
 
     return passages
+
+
+@app.post("/chat")
+def chat(q: Question):
+    """Pipeline RAG complet : recherche sémantique, filtrage par seuil, génération locale sourcée."""
+    passages = [p for p in search(q) if p["score"] >= MIN_SCORE]
+    if not passages:
+        return {
+            "reponse": "Je ne sais pas d'après les documents.",
+            "sources": [],
+            "model": LLM_MODEL,
+        }
+
+    try:
+        r = httpx.post(
+            OLLAMA_URL,
+            timeout=120.0,
+            json={
+                "model": LLM_MODEL,
+                "stream": False,
+                "options": {"temperature": 0},
+                "messages": [
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": build_prompt(q.question, passages)},
+                ],
+            },
+        )
+        r.raise_for_status()
+    except httpx.ConnectError:
+        raise HTTPException(
+            status_code=503,
+            detail="Impossible de joindre Ollama sur http://localhost:11434. Vérifiez que le service tourne.",
+        )
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Erreur Ollama ({exc.response.status_code}) : vérifiez que le modèle '{LLM_MODEL}' est téléchargé.",
+        )
+
+    data = r.json()
+    return {
+        "reponse": data["message"]["content"].strip(),
+        "sources": passages,
+        "model": LLM_MODEL,
+    }
