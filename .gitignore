@@ -6,3 +6,4 @@ data/clean/
 data/chroma/
 data/chunks.json
 *.npy
+neurolex-rag.code-workspace
